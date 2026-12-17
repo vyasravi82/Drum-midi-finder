@@ -1,0 +1,129 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Drum stem to MIDI</title>
+<meta name="claude:search" content="Turn a drum or percussion stem into MIDI notes in the browser. Edit hits on a grid, shape kick, snare and hi-hat sounds, and export MIDI.">
+<script src="detect.js"></script><script src="samples.js"></script>
+<style>
+:root{--bg:#e9edf0;--fg:#18222b;--p:#fff;--l:#c5ced6;--a:#c2341d}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#141b21;--fg:#e6edf2;--p:#1f2931;--l:#3a4853;--a:#ff7a5c;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#141b21;--fg:#e6edf2;--p:#1f2931;--l:#3a4853;--a:#ff7a5c;color-scheme:dark}
+:root{padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif}
+h1{font-size:26px;margin:0 0 8px}
+.r{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
+button,input,select{font:inherit;color:inherit}
+button{background:var(--p);border:1px solid var(--l);border-radius:6px;padding:6px 12px}
+canvas{width:100%;background:var(--p);border-radius:8px;touch-action:manipulation}
+.wide{width:100%}
+.k{background:var(--p);border-radius:8px;padding:10px;flex:1 1 200px}
+.k label{display:flex;justify-content:space-between;gap:8px;margin:4px 0}
+.k input[type=range]{width:110px}.k input[type=number]{width:55px}
+</style>
+<h1>Drum stem to MIDI</h1>
+<p>Choose a drum or percussion stem. Tap the grid to add or remove hits.</p>
+<div class="r"><input type="file" id="file" accept="audio/*"><span id="msg" role="status"></span></div>
+<div class="r"><label>Vocals stem (optional) <input type="file" id="voc" accept="audio/*"></label><label>Vocals volume <input type="range" id="vvol" min="0" max="1.5" step=".05" value="1"></label></div>
+<div class="r">
+<button id="play">Play</button><button id="orig">Now: new drums (tap to compare)</button><button id="stop">Stop</button>
+<label>BPM <input type="number" id="bpm" value="120" min="40" max="240" style="width:65px"></label>
+<button id="quant">Snap to 1/16</button><button id="undo">Undo</button>
+<label>Zoom <input type="range" id="zoom" min="40" max="400" value="120"></label>
+<button id="exp">Download MIDI</button>
+</div>
+<canvas id="cv" height="264"></canvas>
+<input type="range" id="pos" class="wide" min="0" max="1" step="0.01" value="0" aria-label="Scroll timeline">
+<div class="r" id="kit" style="align-items:stretch"></div>
+<script>
+const $=i=>document.getElementById(i);
+const L=[['Kick',36,55,.35,'low',1],['Snare',38,190,.18,'mid',1],['Closed hat',42,8000,.05,'high',1],['Open hat',46,8000,.35,'high',1],['Tom',45,120,.3,null,1],['Cymbal',49,5000,1.2,'high',1]]
+.map((a,k)=>({kit:KIT[k][0],name:a[0],note:a[1],pitch:1,decay:[.6,.4,.15,.5,.5,1.5][k],vol:a[5],sens:6,sample:null}));
+let ac,buf,env,vocal,notes=[],hist=[],timer,srcs=[],t0=0,from=0,playing=false,useOrig=false,bus;
+const cache={};
+const ctx=()=>{if(!ac){ac=new AudioContext();bus={n:ac.createGain(),o:ac.createGain(),v:ac.createGain()};Object.values(bus).forEach(g=>g.connect(ac.destination));bus.o.gain.value=0}ac.resume();return ac};
+const sample=name=>{if(!cache[name]){const d=makeSample(name,ac.sampleRate),b=ac.createBuffer(1,d.length,ac.sampleRate);b.copyToChannel(d,0);cache[name]=b}return cache[name]};
+function detect(k){notes=notes.filter(n=>n.k!==k).concat(detectLane(env,k,L[k].sens))}
+$('file').onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;stop();
+ try{$('msg').textContent='Listening to the stem…';
+  buf=await ctx().decodeAudioData(await f.arrayBuffer());
+  await new Promise(r=>setTimeout(r,30));
+  const m=new Float32Array(buf.length);for(let c=0;c<buf.numberOfChannels;c++)buf.getChannelData(c).forEach((v,i)=>m[i]+=v/buf.numberOfChannels);
+  env=analyze(m,buf.sampleRate);
+  notes=[];hist=[];L.forEach((_,k)=>detect(k));
+  const g=notes.filter(n=>n.k<2).map(n=>n.t).sort((a,b)=>a-b);let best=120,sc=-1;
+  for(let b=75;b<=170;b++){let x=0,y=0;g.forEach(t=>{const a=t*b/60*4*Math.PI;x+=Math.cos(a);y+=Math.sin(a)});const q=Math.hypot(x,y);if(q>sc){sc=q;best=b}}
+  $('bpm').value=best;$('pos').max=buf.duration;$('pos').value=0;
+  $('msg').textContent=notes.length+' hits found. Check the BPM guess.';draw();
+ }catch(x){$('msg').textContent='Could not read this file. Try another MP3 or a WAV.'}
+};
+
+const cv=$('cv'),LW=80,RH=44;
+function draw(){
+ const w=cv.width=cv.clientWidth||600,g=cv.getContext('2d'),z=+$('zoom').value,st=+$('pos').value,cs=getComputedStyle(document.documentElement),c=n=>cs.getPropertyValue(n);
+ g.font='12px system-ui';
+ const beat=60/$('bpm').value,o=origin();
+ for(let i=Math.floor((st-o)/beat);o+i*beat<st+(w-LW)/z;i++){const x=LW+(o+i*beat-st)*z;g.fillStyle=c('--l');if(x>=LW)g.fillRect(x,0,i%4?1:3,264)}
+ notes.forEach(n=>{const x=LW+(n.t-st)*z;if(x>=LW&&x<w){g.globalAlpha=.35+n.v/200;g.fillStyle=c('--a');g.fillRect(x,n.k*RH+8,8,28)}});
+ g.globalAlpha=1;L.forEach((l,k)=>{g.fillStyle=c('--fg');g.fillText(l.name,6,k*RH+26);g.fillStyle=c('--l');g.fillRect(0,k*RH+RH-1,w,1)});
+ if(playing){g.fillStyle=c('--fg');g.fillRect(LW+(now()-st)*z,0,2,264)}
+}
+const origin=()=>{const a=notes.filter(n=>n.k===0).map(n=>n.t);return a.length?Math.min(...a):0};
+const save=()=>{hist.push(JSON.stringify(notes));if(hist.length>50)hist.shift()};
+cv.onclick=e=>{
+ const r=cv.getBoundingClientRect(),x=e.clientX-r.left,k=Math.floor((e.clientY-r.top)*264/r.height/RH),z=+$('zoom').value;
+ if(k<0||k>5)return;if(x<LW){hit(k,ctx().currentTime,100);return}
+ const t=+$('pos').value+(x-LW)/z,i=notes.findIndex(n=>n.k===k&&t>=n.t-4/z&&t<=n.t+12/z);
+ save();if(i>=0)notes.splice(i,1);else{notes.push({k,t,v:100});hit(k,ctx().currentTime,100)}draw();
+};
+$('undo').onclick=()=>{if(hist.length){notes=JSON.parse(hist.pop());draw()}};
+$('quant').onclick=()=>{save();const s=15/$('bpm').value,o=origin();notes.forEach(n=>n.t=Math.max(0,o+Math.round((n.t-o)/s)*s));draw()};
+
+function hit(k,when,v){
+ const l=L[k],s=ac.createBufferSource(),g=ac.createGain();s.buffer=l.sample||sample(l.kit);s.playbackRate.value=l.pitch;
+ g.gain.setValueAtTime(l.vol*v/127,when);g.gain.setTargetAtTime(0,when+l.decay*.7,l.decay*.1);
+ s.connect(g);g.connect(playing?bus.n:ac.destination);s.start(when);s.stop(when+l.decay*1.5);srcs.push(s);s.onended=()=>srcs.splice(srcs.indexOf(s),1);
+}
+const now=()=>from+ac.currentTime-t0;
+function stop(){playing=false;clearInterval(timer);srcs.forEach(s=>{try{s.stop()}catch(e){}});if(buf)draw()}
+function start(){
+ if(!buf&&!notes.length)return;stop();ctx();from=+$('pos').value;t0=ac.currentTime+.05;playing=true;
+ [[buf,bus.o],[vocal,bus.v]].forEach(([b,out])=>{if(b&&from<b.duration){const s=ac.createBufferSource();s.buffer=b;s.connect(out);s.start(t0,from);srcs.push(s)}});bus.v.gain.value=+$('vvol').value;
+ let done=from;const home=from,z=()=>+$('zoom').value;
+ timer=setInterval(()=>{
+  const n=now(),to=n+.15;
+  {notes.forEach(x=>{if(x.t>=done&&x.t<to)hit(x.k,t0+x.t-home,x.v)});done=Math.max(done,to)}
+  const span=(cv.width-LW)/z();if(n>+$('pos').value+span*.9)$('pos').value=n;draw();
+  if(n>(buf?buf.duration:Math.max(...notes.map(x=>x.t))+1))stop();
+ },40);
+}
+$('play').onclick=start;
+$('orig').onclick=()=>{ctx();useOrig=!useOrig;bus.o.gain.value=+useOrig;bus.n.gain.value=+!useOrig;$('orig').textContent='Now: '+(useOrig?'original':'new')+' drums (tap to compare)'};
+$('vvol').oninput=()=>{ctx();bus.v.gain.value=+$('vvol').value};
+$('voc').onchange=async e=>{const f=e.target.files[0];if(f)try{vocal=await ctx().decodeAudioData(await f.arrayBuffer());$('msg').textContent='Vocals loaded.'}catch(x){$('msg').textContent='Could not read the vocals file.'}};$('stop').onclick=stop;
+['pos','zoom','bpm'].forEach(i=>$(i).oninput=draw);onresize=draw;
+
+L.forEach((l,k)=>{
+ const d=document.createElement('div');d.className='k';
+ const row=(n,p,min,max,step)=>`<label>${n}<input type="range" data-p="${p}" min="${min}" max="${max}" step="${step}" value="${l[p]}"></label>`;
+ d.innerHTML=`<b>${l.name}</b>`+row('Volume','vol',0,1.5,.05)+`<label>Sound<select data-p="kit">${KIT[k].map(n=>`<option>${n}</option>`).join('')}</select></label>`+row('Pitch','pitch',.5,2,.01)+row('Length','decay',.03,2,.01)+row('Detection','sens',1,10,1)+`<label>MIDI note<input type="number" data-p="note" min="0" max="127" value="${l.note}"></label><label>Your sample<input type="file" accept="audio/*" style="width:120px"></label>`;
+ d.onchange=async e=>{const i=e.target,p=i.dataset.p;
+  if(!p){if(i.files[0])try{l.sample=await ctx().decodeAudioData(await i.files[0].arrayBuffer())}catch(x){$('msg').textContent='Could not read that sample.';return}}
+  else if(p==='kit'){l.kit=i.value;l.sample=null}else l[p]=+i.value;
+  if(p==='sens'){if(env){save();detect(k);draw()}}else if(p!=='note')hit(k,ctx().currentTime,100)};
+ $('kit').append(d);
+});
+
+function midi(){
+ const bpm=+$('bpm').value||120,ev=[];
+ notes.forEach(n=>{const t=Math.round(n.t*bpm/60*480);ev.push([t,0x99,L[n.k].note,n.v],[t+60,0x89,L[n.k].note,0])});
+ ev.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+ const us=Math.round(6e7/bpm),tr=[0,255,81,3,us>>16&255,us>>8&255,us&255];let last=0;
+ for(const [t,...m] of ev){let d=t-last;last=t;const q=[d&127];while(d>>=7)q.unshift(d&127|128);tr.push(...q,...m)}
+ tr.push(0,255,47,0);const n=tr.length;
+ return [77,84,104,100,0,0,0,6,0,0,0,1,1,224,77,84,114,107,n>>>24,n>>16&255,n>>8&255,n&255].concat(tr);
+}
+$('exp').onclick=()=>{
+ if(!notes.length){$('msg').textContent='Load a stem or add some hits first.';return}
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([new Uint8Array(midi())],{type:'audio/midi'}));a.download='drums.mid';a.click();
+};
+draw();
+</script>
